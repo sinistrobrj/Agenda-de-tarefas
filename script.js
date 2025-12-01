@@ -1,4 +1,29 @@
-/* ========= VARIÁVEIS ========= */
+/* ============================
+   IMPORTS FIREBASE (MODULAR)
+============================ */
+import {
+    getAuth,
+    onAuthStateChanged,
+    signInWithEmailAndPassword,
+    createUserWithEmailAndPassword
+} from "https://www.gstatic.com/firebasejs/10.7.0/firebase-auth.js";
+
+import {
+    collection,
+    doc,
+    setDoc,
+    getDoc,
+    getDocs
+} from "https://www.gstatic.com/firebasejs/10.7.0/firebase-firestore.js";
+
+import { app, db } from "./firebase-config.js";
+
+/* INSTÂNCIA DO AUTH */
+const auth = getAuth(app);
+
+/* ============================
+   VARIÁVEIS DO DOM
+============================ */
 const calendarDays = document.getElementById("calendar-days");
 const monthYear = document.getElementById("month-year");
 const prevMonthBtn = document.getElementById("prev-month");
@@ -9,87 +34,268 @@ const lista = document.getElementById("lista");
 const inputTarefa = document.getElementById("tarefa");
 const addBtn = document.getElementById("add-btn");
 
+const loginModal = document.getElementById("login-modal");
+const emailInput = document.getElementById("email-input");
+const passwordInput = document.getElementById("password-input");
+const loginBtn = document.getElementById("login-btn");
+const registerBtn = document.getElementById("register-btn");
+const toggleAuth = document.getElementById("toggle-auth");
+const authTitle = document.getElementById("auth-title");
+const authError = document.getElementById("auth-error");
+
+/* ============================
+   VARIÁVEIS GLOBAIS
+============================ */
 let dataAtual = new Date();
 let diaSelecionado = formatarData(new Date());
+let usuarioAtivo = null;
+let isLoginMode = true;
+let diasComTarefas = {};
 
-/* ========= FUNÇÃO PARA FORMATAR DATA ========= */
+/* ============================
+   AUTENTICAÇÃO
+============================ */
+function displayAuthError(msg) {
+    authError.textContent = msg;
+}
+
+function toggleAuthMode() {
+    isLoginMode = !isLoginMode;
+
+    authTitle.textContent = isLoginMode ? "Acessar Agenda" : "Criar Nova Conta";
+    loginBtn.style.display = isLoginMode ? "block" : "none";
+    registerBtn.style.display = isLoginMode ? "none" : "block";
+    toggleAuth.textContent = isLoginMode ? "Mudar para Registro" : "Mudar para Login";
+
+    displayAuthError("");
+}
+
+toggleAuth.addEventListener("click", e => {
+    e.preventDefault();
+    toggleAuthMode();
+});
+
+function handleAuth() {
+    const email = emailInput.value.trim();
+    const password = passwordInput.value.trim();
+
+    if (!email || !password) {
+        displayAuthError("Preencha email e senha.");
+        return;
+    }
+
+    if (isLoginMode) {
+        signInWithEmailAndPassword(auth, email, password)
+            .catch(() => displayAuthError("Email ou senha incorretos."));
+    } else {
+        createUserWithEmailAndPassword(auth, email, password)
+            .catch(err => {
+                if (err.code === "auth/email-already-in-use")
+                    displayAuthError("Email já está em uso.");
+                else if (err.code === "auth/weak-password")
+                    displayAuthError("A senha precisa ter pelo menos 6 caracteres.");
+                else
+                    displayAuthError("Erro ao criar conta.");
+            });
+    }
+}
+
+loginBtn.addEventListener("click", handleAuth);
+registerBtn.addEventListener("click", handleAuth);
+
+/* ============================
+   MONITORAR LOGIN
+============================ */
+onAuthStateChanged(auth, async (user) => {
+    if (user) {
+        usuarioAtivo = user.uid;
+        loginModal.style.display = "none";
+
+        gerarCalendario();
+        await carregarTarefas();
+    } else {
+        usuarioAtivo = null;
+        loginModal.style.display = "flex";
+        lista.innerHTML = "";
+        tituloDia.textContent = "Faça login para ver as tarefas";
+    }
+});
+
+/* ============================
+   FIRESTORE - SALVAR TAREFAS
+============================ */
+async function salvarTarefas(data, tarefas) {
+    if (!usuarioAtivo) return;
+
+    await setDoc(
+        doc(db, "users", usuarioAtivo, "tasks", data),
+        { tarefas }
+    );
+
+    carregarIndicadoresTarefas();
+}
+
+/* ============================
+   FIRESTORE - CARREGAR TAREFAS
+============================ */
+async function carregarTarefas() {
+    if (!usuarioAtivo) return;
+
+    lista.innerHTML = "";
+    tituloDia.textContent = `Tarefas de ${diaSelecionado}`;
+
+    const ref = doc(db, "users", usuarioAtivo, "tasks", diaSelecionado);
+    const snap = await getDoc(ref);
+
+    const tarefas = snap.exists() ? snap.data().tarefas : [];
+
+    if (tarefas.length === 0) {
+        lista.innerHTML = `<p style="text-align:center;color:#888;margin-top:20px;">Nenhuma tarefa.</p>`;
+        return;
+    }
+
+    tarefas.forEach((tarefa, i) =>
+        criarCardTarefa(tarefa.texto, tarefa.feita, i)
+    );
+}
+
+/* ============================
+   FIRESTORE - DIAS COM TAREFAS
+============================ */
+async function carregarIndicadoresTarefas() {
+    if (!usuarioAtivo) return;
+
+    diasComTarefas = {};
+
+    const ref = collection(db, "users", usuarioAtivo, "tasks");
+    const snap = await getDocs(ref);
+
+    const ano = dataAtual.getFullYear();
+    const mes = dataAtual.getMonth() + 1;
+
+    snap.forEach(d => {
+        const id = d.id;
+        const [y, m] = id.split("-");
+
+        if (parseInt(y) === ano && parseInt(m) === mes) {
+            if (d.data().tarefas.length > 0) {
+                diasComTarefas[id] = true;
+            }
+        }
+    });
+
+    gerarCalendario(false);
+}
+
+/* ============================
+   CALENDÁRIO
+============================ */
 function formatarData(data) {
     let d = data.getDate().toString().padStart(2, "0");
     let m = (data.getMonth() + 1).toString().padStart(2, "0");
     let a = data.getFullYear();
-    return `${a}-${m}-${d}`; 
+    return `${a}-${m}-${d}`;
 }
 
-/* ========= GERAR CALENDÁRIO ========= */
-function gerarCalendario() {
+function gerarCalendario(load = true) {
+    if (!usuarioAtivo) return;
+
     calendarDays.innerHTML = "";
 
     const ano = dataAtual.getFullYear();
     const mes = dataAtual.getMonth();
-    
+
     const primeiroDiaSemana = new Date(ano, mes, 1).getDay();
     const ultimoDia = new Date(ano, mes + 1, 0).getDate();
 
     const meses = [
-        "Janeiro","Fevereiro","Março","Abril","Maio","Junho",
-        "Julho","Agosto","Setembro","Outubro","Novembro","Dezembro"
+        "Janeiro", "Fevereiro", "Março", "Abril", "Maio", "Junho",
+        "Julho", "Agosto", "Setembro", "Outubro", "Novembro", "Dezembro"
     ];
 
     monthYear.textContent = `${meses[mes]} ${ano}`;
 
-    // espaços antes do dia 1
     for (let i = 0; i < primeiroDiaSemana; i++) {
-        const vazio = document.createElement("div");
-        vazio.classList.add("empty");
-        calendarDays.appendChild(vazio);
+        const v = document.createElement("div");
+        v.classList.add("empty");
+        calendarDays.appendChild(v);
     }
 
-    // dias do mês
     for (let dia = 1; dia <= ultimoDia; dia++) {
-        const element = document.createElement("div");
-        element.textContent = dia;
+        const el = document.createElement("div");
+        el.textContent = dia;
 
-        let dataString = `${ano}-${(mes+1).toString().padStart(2,"0")}-${dia.toString().padStart(2,"0")}`;
+        const dataStr =
+            `${ano}-${(mes + 1).toString().padStart(2, "0")}-${dia.toString().padStart(2, "0")}`;
 
-        // destaca o dia atual
-        if (dataString === formatarData(new Date())) {
-            element.classList.add("dia-atual");
-        }
+        if (diasComTarefas[dataStr]) el.classList.add("has-task");
+        if (dataStr === diaSelecionado) el.classList.add("dia-selecionado");
+        if (dataStr === formatarData(new Date())) el.classList.add("dia-atual");
 
-        // destaca o dia selecionado
-        if (dataString === diaSelecionado) {
-            element.classList.add("dia-selecionado");
-        }
-
-        element.addEventListener("click", () => {
-            diaSelecionado = dataString;
-            gerarCalendario();
+        el.addEventListener("click", () => {
+            diaSelecionado = dataStr;
+            gerarCalendario(false);
             carregarTarefas();
         });
 
-        calendarDays.appendChild(element);
+        calendarDays.appendChild(el);
     }
+
+    if (load) carregarIndicadoresTarefas();
 }
 
-/* ========= SALVAR TAREFAS ========= */
-function salvarTarefas(data, tarefas) {
-    localStorage.setItem(data, JSON.stringify(tarefas));
+/* ============================
+   ADICIONAR TAREFA
+============================ */
+addBtn.addEventListener("click", async () => {
+    if (!usuarioAtivo) return;
+
+    const texto = inputTarefa.value.trim();
+    if (!texto) return;
+
+    const ref = doc(db, "users", usuarioAtivo, "tasks", diaSelecionado);
+    const snap = await getDoc(ref);
+
+    let tarefas = snap.exists() ? snap.data().tarefas : [];
+
+    tarefas.push({ texto, feita: false });
+
+    await salvarTarefas(diaSelecionado, tarefas);
+
+    inputTarefa.value = "";
+    carregarTarefas();
+});
+
+/* ============================
+   AÇÕES DAS TAREFAS
+============================ */
+async function marcarComoConcluida(i) {
+    const ref = doc(db, "users", usuarioAtivo, "tasks", diaSelecionado);
+    const snap = await getDoc(ref);
+    if (!snap.exists()) return;
+
+    let tarefas = snap.data().tarefas;
+    tarefas[i].feita = !tarefas[i].feita;
+
+    await salvarTarefas(diaSelecionado, tarefas);
+    carregarTarefas();
 }
 
-/* ========= CARREGAR TAREFAS ========= */
-function carregarTarefas() {
-    lista.innerHTML = "";
+async function removerTarefa(i) {
+    const ref = doc(db, "users", usuarioAtivo, "tasks", diaSelecionado);
+    const snap = await getDoc(ref);
+    if (!snap.exists()) return;
 
-    let tarefas = JSON.parse(localStorage.getItem(diaSelecionado)) || [];
+    let tarefas = snap.data().tarefas;
+    tarefas.splice(i, 1);
 
-    tituloDia.textContent = `Tarefas de ${diaSelecionado}`;
-
-    tarefas.forEach((tarefa, index) => {
-        criarCardTarefa(tarefa.texto, tarefa.feita, index);
-    });
+    await salvarTarefas(diaSelecionado, tarefas);
+    carregarTarefas();
 }
 
-/* ========= CRIAR CARD DE TAREFA ========= */
+/* ============================
+   UI DAS TAREFAS
+============================ */
 function criarCardTarefa(texto, feita, index) {
     const card = document.createElement("div");
     card.classList.add("task-card");
@@ -100,8 +306,6 @@ function criarCardTarefa(texto, feita, index) {
 
     const check = document.createElement("i");
     check.classList.add("fa-solid", "fa-circle-check", "task-check");
-    check.style.color = feita ? "#4caf50" : "#555";
-
     check.addEventListener("click", () => marcarComoConcluida(index));
 
     const span = document.createElement("span");
@@ -120,37 +324,9 @@ function criarCardTarefa(texto, feita, index) {
     lista.appendChild(card);
 }
 
-/* ========= ADICIONAR TAREFA ========= */
-addBtn.addEventListener("click", () => {
-    let texto = inputTarefa.value.trim();
-    if (texto === "") return;
-
-    let tarefas = JSON.parse(localStorage.getItem(diaSelecionado)) || [];
-
-    tarefas.push({ texto: texto, feita: false });
-    salvarTarefas(diaSelecionado, tarefas);
-
-    inputTarefa.value = "";
-    carregarTarefas();
-});
-
-/* ========= MARCAR TAREFA COMO CONCLUÍDA ========= */
-function marcarComoConcluida(index) {
-    let tarefas = JSON.parse(localStorage.getItem(diaSelecionado)) || [];
-    tarefas[index].feita = !tarefas[index].feita;
-    salvarTarefas(diaSelecionado, tarefas);
-    carregarTarefas();
-}
-
-/* ========= REMOVER TAREFA ========= */
-function removerTarefa(index) {
-    let tarefas = JSON.parse(localStorage.getItem(diaSelecionado)) || [];
-    tarefas.splice(index, 1);
-    salvarTarefas(diaSelecionado, tarefas);
-    carregarTarefas();
-}
-
-/* ========= BOTÕES DE TROCA DE MÊS ========= */
+/* ============================
+   BOTÕES DO CALENDÁRIO
+============================ */
 prevMonthBtn.addEventListener("click", () => {
     dataAtual.setMonth(dataAtual.getMonth() - 1);
     gerarCalendario();
@@ -160,8 +336,3 @@ nextMonthBtn.addEventListener("click", () => {
     dataAtual.setMonth(dataAtual.getMonth() + 1);
     gerarCalendario();
 });
-
-
-/* ========= INICIALIZAÇÃO ========= */
-gerarCalendario();
-carregarTarefas();
